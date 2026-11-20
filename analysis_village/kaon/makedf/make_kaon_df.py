@@ -102,7 +102,8 @@ DECAY_MODES = {
 G4_PROCESS_DECAY = 3
 
 
-def k_has_daughter(tpartdf: pd.DataFrame, ktype: str, require_contained: bool=True) -> pd.DataFrame:
+def k_has_daughter(tpartdf: pd.DataFrame, ktype: str, require_contained: bool=True,
+                   primary_kaons=None) -> pd.DataFrame:
     """
     Signal identification using backward hierarchy traversal.
 
@@ -126,6 +127,9 @@ def k_has_daughter(tpartdf: pd.DataFrame, ktype: str, require_contained: bool=Tr
     at rest is enough to push a clean Kmu2 to three daughters and refuse it --
     4.5% of contained two-body decays over the 194 reference flatcafs, all of
     which then land in true_type 3.
+
+    *primary_kaons*, (entry, G4ID) pairs, restricts the chains to those vertex kaons
+    (true_type passes leading_primary_kaon); None accepts any.
     """
     nullcols = ['daughter_pdg', 'n_k_interactions']
     nulldf = pd.DataFrame(columns=nullcols, dtype=float)
@@ -190,6 +194,9 @@ def k_has_daughter(tpartdf: pd.DataFrame, ktype: str, require_contained: bool=Tr
             is_first_step = False
 
         is_primary_k = is_k_parent & (parents.parent_p == 10000000)
+        if primary_kaons is not None:
+            is_primary_k &= pd.MultiIndex.from_arrays(
+                [parents['entry'], parents['G4ID_p']]).isin(primary_kaons)
 
         if require_contained:
             p_start = parents[['start.x_p', 'start.y_p', 'start.z_p']].rename(columns=lambda x: x.split('_')[0].split('.')[-1])
@@ -330,7 +337,7 @@ def _classify_producer(pdg):
 
 def _empty_origins():
     return pd.DataFrame(
-        {"origin": [], "origin_pdg": [], "n_reinteractions": []},
+        {"origin": [], "origin_pdg": [], "n_reinteractions": [], "root_G4ID": []},
         index=pd.MultiIndex.from_arrays([[], []], names=["entry", "G4ID"]),
     ).astype(int)
 
@@ -350,6 +357,8 @@ def resolve_k_origins(tpartdf, max_depth=32):
                           for KORIGIN_K0, the earliest kaon on the walk
         n_reinteractions  charged-kaon -> kaon steps before the first neutral
                           kaon; 0 marks a production (charge exchange included)
+        root_G4ID         G4ID of the chain's first kaon segment (for a primary
+                          kaon, the track the generator produced)
 
     Named n_reinteractions, not n_k_interactions, so that a per-kaon row can be
     joined against true_type_df without a column collision -- true_type_df
@@ -378,6 +387,7 @@ def resolve_k_origins(tpartdf, max_depth=32):
             columns={'nre': 'n_reinteractions'})
         r['origin'] = origin
         r['origin_pdg'] = origin_pdg
+        r['root_G4ID'] = rows['G4ID'].to_numpy()
         found.append(r)
 
     def _record_split(rows, origin):
@@ -428,7 +438,24 @@ def resolve_k_origins(tpartdf, max_depth=32):
         return _empty_origins()
     res = pd.concat(found).rename(columns={'k_G4ID': 'G4ID'})
     return res.set_index(['entry', 'G4ID'])[
-        ['origin', 'origin_pdg', 'n_reinteractions']].astype(int)
+        ['origin', 'origin_pdg', 'n_reinteractions', 'root_G4ID']].astype(int)
+
+
+def leading_primary_kaon(tpartdf, ktype: str = 'kplus') -> pd.MultiIndex:
+    """(entry, G4ID) of each interaction's leading primary kaon: highest genE at the vertex.
+
+    true_type describes this one kaon -- its momentum, decay and containment -- so an
+    interaction with two vertex K+ is labelled by the leading one, and a correctly
+    reconstructed decay of the other is not signal. Leading rather than record order,
+    because a generator-level calculation can reproduce it.
+    """
+    df = _flat_true_particles(tpartdf)
+    k = df[(df.pdg == KPDG[ktype]) & (df.parent == G4_PRIMARY_PARENT)]
+    if k.empty:
+        return pd.MultiIndex.from_arrays([[], []], names=['entry', 'G4ID'])
+    lead = k.loc[k.groupby(['entry', 'interaction_id'])['genE'].idxmax()]
+    return pd.MultiIndex.from_arrays([lead['entry'].to_numpy(), lead['G4ID'].to_numpy()],
+                                     names=['entry', 'G4ID'])
 
 
 def k_origin_counts(tpartdf):
@@ -653,7 +680,8 @@ def make_true_kaon_df(f: dict) -> pd.DataFrame:
     return out
 
 
-def k_chain_contained(tpartdf, ktype: str = 'kplus') -> pd.Series:
+def k_chain_contained(tpartdf, ktype: str = 'kplus',
+                      primary_kaons=None) -> pd.Series:
     """Is every segment of the interaction's kaon FV-contained, start and end?
 
     This is the containment ``k_has_daughter`` actually requires. That function
@@ -672,8 +700,8 @@ def k_chain_contained(tpartdf, ktype: str = 'kplus') -> pd.Series:
 
     Segments are grouped by ``resolve_k_origins``' ``KORIGIN_PRIMARY`` class, so
     a kaon produced later in a shower does not drag the flag down. An interaction
-    holding two vertex kaons ANDs both; that is 0 of 194 flatcafs here and the
-    per-interaction flag has no way to say "one of them" anyway.
+    holding two vertex kaons ANDs both, unless *primary_kaons* ((entry, G4ID) of
+    vertex kaons, as from leading_primary_kaon) names the one to test.
 
     Returns a bool Series indexed by (entry, interaction_id). Interactions with
     no charged kaon are absent, and the caller reindexes to False.
@@ -689,8 +717,11 @@ def k_chain_contained(tpartdf, ktype: str = 'kplus') -> pd.Series:
         return pd.Series(dtype=bool)
 
     origins = resolve_k_origins(tpartdf)
-    kaons = kaons.join(origins['origin'], on=['entry', 'G4ID'])
+    kaons = kaons.join(origins[['origin', 'root_G4ID']], on=['entry', 'G4ID'])
     kaons = kaons[kaons['origin'] == KORIGIN_PRIMARY]
+    if primary_kaons is not None:
+        kaons = kaons[pd.MultiIndex.from_arrays(
+            [kaons['entry'], kaons['root_G4ID']]).isin(primary_kaons)]
     if kaons.empty:
         return pd.Series(dtype=bool)
 
@@ -732,20 +763,22 @@ def make_true_type_df(f) -> pd.DataFrame:
     kplus_mask = (mcprimdf.pdg == KPDG['kplus'])
     kplus_df = mcprimdf[kplus_mask].copy()
 
-    kplus_first = kplus_df.groupby(level=[0, 1]).first()
-    true_E_kaon = kplus_first['genE']
+    # The leading K+ (highest energy), the kaon k_has_daughter and k_chain_contained
+    # are restricted to below via leading_primary_kaon.
+    true_E_kaon = kplus_df.groupby(level=[0, 1])['genE'].max()
     true_P_kaon = np.sqrt(np.maximum(0, true_E_kaon**2 - KMASS['kplus']**2)).fillna(0)
 
     # The containment k_has_daughter requires -- every segment of the kaon,
     # start and end -- rather than the end point of the first one. See
     # k_chain_contained for why the two used to differ and what that cost.
-    is_k_contained = k_chain_contained(_true_particles(f))
+    lead_k = leading_primary_kaon(_true_particles(f), 'kplus')
+    is_k_contained = k_chain_contained(_true_particles(f), primary_kaons=lead_k)
     is_k_contained = is_k_contained.reindex(mcdf.index).fillna(False).astype(bool)
 
     # 3. Daughter association (hierarchy traversal)
     tpartdf = _true_particles(f)
 
-    k_info = k_has_daughter(tpartdf, 'kplus', require_contained=True)
+    k_info = k_has_daughter(tpartdf, 'kplus', require_contained=True, primary_kaons=lead_k)
     k_counts = k_origin_counts(tpartdf)
 
     # 4. Consolidate into our minimal dataframe
