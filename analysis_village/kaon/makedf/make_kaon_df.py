@@ -44,6 +44,116 @@ PRIM_SPECIES = {
     "n_gamma":   (   22, 0.0,      0.010),
 }
 
+# --- true available energy ----------------------------------------------------
+# E_avail of an interaction: the visible energy of its primaries (after FSI) without the
+# leading K+ and the primary charged lepton. Invisible: neutrinos, neutrons, K_L. Total energy:
+# pi0, photons, electrons. Kinetic energy: every other hadron. Weakly decaying strange hadrons
+# are decayed in flight (two-body, isotropic in the rest frame) and their daughters counted by
+# the same rules, since what the detector sees of a Lambda -> n pi0 is the pi0. Split into
+# proton-like (baryons, kaons), charged-pion and electromagnetic parts. The decay channel and
+# angle come from a hash of each primary's genE and position in the record, so a respin
+# reproduces the column. kaonana studies/obsvars/eavail.py is the reference implementation.
+_EAV_M = {"p": 0.938272, "n": 0.939565, "pic": 0.139570, "pi0": 0.134977,
+          "lambda": 1.115683, "sigmap": 1.18937, "sigmam": 1.197449, "sigma0": 1.192642}
+_EAV_INVISIBLE = (12, -12, 14, -14, 16, -16, 2112, -2112, 130)
+_EAV_EM = (111, 22, 11, -11)
+
+
+def _eav_uniforms(keys: np.ndarray, n: int) -> np.ndarray:
+    """*n* uniforms in [0, 1) per uint64 key (splitmix64)."""
+    out = np.empty((len(keys), n))
+    with np.errstate(over="ignore"):
+        for i in range(n):
+            z = keys + np.uint64(0x9E3779B97F4A7C15) * np.uint64(i + 1)
+            z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+            z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+            z = z ^ (z >> np.uint64(31))
+            out[:, i] = (z >> np.uint64(11)).astype(np.float64) / float(1 << 53)
+    return out
+
+
+def _eav_daughter_energy(e, p, m_parent, m1, m2, cos):
+    e_star = (m_parent**2 + m1**2 - m2**2) / (2 * m_parent)
+    p_star = np.sqrt(np.maximum(e_star**2 - m1**2, 0.0))
+    return (e * e_star + p * p_star * cos) / m_parent
+
+
+def _eav_lambda(e, p, u_channel, u_cos):
+    m = _EAV_M
+    to_p = u_channel < 0.639
+    cos = 2 * u_cos - 1
+    e_pim = _eav_daughter_energy(e, p, m["lambda"], m["pic"], m["p"], cos)
+    e_pi0 = _eav_daughter_energy(e, p, m["lambda"], m["pi0"], m["n"], cos)
+    return (np.where(to_p, e - e_pim - m["p"], 0.0), np.where(to_p, e_pim - m["pic"], 0.0),
+            np.where(to_p, 0.0, e_pi0))
+
+
+def eavail_components(pdg, e, p, u):
+    """Per primary (proton-like KE, charged-pion KE, EM energy) in GeV; *u* is (n, 4) uniforms."""
+    m = _EAV_M
+    pdg = np.asarray(pdg)
+    a = np.abs(pdg)
+    mass = np.sqrt(np.maximum(e**2 - p**2, 0.0))
+    vp = np.where(~np.isin(a, (211, 11, 22, 111)) & ~np.isin(pdg, _EAV_INVISIBLE), e - mass, 0.0)
+    vpi = np.where(a == 211, e - mass, 0.0)
+    vem = np.where(np.isin(pdg, _EAV_EM), e, 0.0)
+    s = a == 3122
+    vp[s], vpi[s], vem[s] = _eav_lambda(e[s], p[s], u[s, 0], u[s, 1])
+    s = a == 3222
+    to_p = u[s, 0] < 0.516
+    cos = 2 * u[s, 1] - 1
+    e_pi0 = _eav_daughter_energy(e[s], p[s], m["sigmap"], m["pi0"], m["p"], cos)
+    e_pip = _eav_daughter_energy(e[s], p[s], m["sigmap"], m["pic"], m["n"], cos)
+    vp[s] = np.where(to_p, e[s] - e_pi0 - m["p"], 0.0)
+    vem[s] = np.where(to_p, e_pi0, 0.0)
+    vpi[s] = np.where(to_p, 0.0, e_pip - m["pic"])
+    s = a == 3112
+    vp[s], vem[s] = 0.0, 0.0
+    vpi[s] = _eav_daughter_energy(e[s], p[s], m["sigmam"], m["pic"], m["n"], 2 * u[s, 1] - 1) - m["pic"]
+    s = a == 3212
+    e_g = _eav_daughter_energy(e[s], p[s], m["sigma0"], 0.0, m["lambda"], 2 * u[s, 1] - 1)
+    e_l = e[s] - e_g
+    p_l = np.sqrt(np.maximum(e_l**2 - m["lambda"]**2, 0.0))
+    lp, lpi, lem = _eav_lambda(e_l, p_l, u[s, 2], u[s, 3])
+    vp[s], vpi[s], vem[s] = lp, lpi, lem + e_g
+    k_s = (a == 310) | ((a == 311) & (u[:, 2] < 0.5))
+    vp[(a == 311) & ~k_s] = 0.0
+    to_charged = u[k_s, 0] < 0.692
+    vp[k_s] = 0.0
+    vpi[k_s] = np.where(to_charged, e[k_s] - 2 * m["pic"], 0.0)
+    vem[k_s] = np.where(to_charged, 0.0, e[k_s])
+    return vp, vpi, vem
+
+
+def true_eavail(prim: pd.DataFrame) -> pd.DataFrame:
+    """``true_e_avail`` and its parts per interaction, from primaries with pdg, genE, genp."""
+    levels = list(range(prim.index.nlevels - 1))
+    pdg = prim["pdg"].to_numpy().astype(int)
+    e = prim["genE"].to_numpy(float)
+    genp = prim["genp"]
+    p = np.sqrt(genp["x"].to_numpy(float) ** 2 + genp["y"].to_numpy(float) ** 2
+                + genp["z"].to_numpy(float) ** 2)
+    pos = prim.groupby(level=levels).cumcount().to_numpy().astype(np.uint64)
+    keys = np.round(np.nan_to_num(e) * 1e7).astype(np.int64).astype(np.uint64) * np.uint64(1000003) + pos
+    vp, vpi, vem = eavail_components(pdg, np.nan_to_num(e), np.nan_to_num(p), _eav_uniforms(keys, 4))
+    parts = pd.DataFrame({"true_e_avail_p": vp, "true_e_avail_pi": vpi, "true_e_avail_em": vem},
+                         index=prim.index)
+    # Not counted: the leading K+ (the measured kaon) and the charged lepton of a CC interaction.
+    ranked = prim.assign(_e=np.nan_to_num(e))
+    for code in ((321,), (11, -11, 13, -13, 15, -15)):
+        cand = ranked[ranked["pdg"].isin(code)]
+        if len(cand):
+            drop = cand["_e"].groupby(level=levels).idxmax().to_numpy()
+            parts.loc[list(drop)] = 0.0
+    out = parts.groupby(level=levels).sum()
+    out["true_e_avail"] = out.sum(axis=1)
+    return out.astype("float32")
+
+
+#: true_type's available-energy columns, from :func:`true_eavail`.
+EAVAIL_COLS = ("true_e_avail", "true_e_avail_p", "true_e_avail_pi", "true_e_avail_em")
+
+
 InFV_SBND = functools.partial(util.InFV, inzback=np.nan, det='SBND')
 
 
@@ -756,7 +866,8 @@ def make_true_type_df(f) -> pd.DataFrame:
     # 2. Load primary info (specifically for K+)
     prim_branches = [
         'rec.mc.nu.prim.pdg', 'rec.mc.nu.prim.genE',
-        'rec.mc.nu.prim.end.x', 'rec.mc.nu.prim.end.y', 'rec.mc.nu.prim.end.z'
+        'rec.mc.nu.prim.end.x', 'rec.mc.nu.prim.end.y', 'rec.mc.nu.prim.end.z',
+        'rec.mc.nu.prim.genp.x', 'rec.mc.nu.prim.genp.y', 'rec.mc.nu.prim.genp.z',
     ]
     mcprimdf = ph.loadbranches(f["recTree"], prim_branches).rec.mc.nu.prim
 
@@ -848,6 +959,11 @@ def make_true_type_df(f) -> pd.DataFrame:
         res[_col] = k_counts[_col] if _col in k_counts.columns else 0
         res[_col] = res[_col].fillna(0).astype(int)
 
+    # Available energy without the kaon (true_eavail). An interaction with no primaries has 0.
+    _eav = true_eavail(mcprimdf).reindex(res.index).fillna(0.0)
+    for _col in EAVAIL_COLS:
+        res[_col] = _eav[_col]
+
     # 5. Compute 'true_type'
     #     1  K+ -> mu+          (signal)
     #     2  K+ -> pi+          (signal)
@@ -893,10 +1009,12 @@ def make_true_type_df(f) -> pd.DataFrame:
                   'true_W', 'true_Q2', 'genie_inttype', 'target_pdg',
                   'true_vtx_x', 'true_vtx_y', 'true_vtx_z']
                  + list(KORIGIN_COUNT_COLS.values())
-                 + list(PRIM_SPECIES))
+                 + list(PRIM_SPECIES)
+                 + list(EAVAIL_COLS))
     # Small enumerations and counters: true_type is 1-99, the rest are far below 32767.
     narrow = {'true_type': 'int8', 'genie_mode': 'int16', 'n_k_interactions': 'int16',
-              **{c: 'int16' for c in [*KORIGIN_COUNT_COLS.values(), *PRIM_SPECIES]}}
+              **{c: 'int16' for c in [*KORIGIN_COUNT_COLS.values(), *PRIM_SPECIES]},
+              **{c: 'float32' for c in EAVAIL_COLS}}
     return res[keep_cols].astype(narrow)
 
 
